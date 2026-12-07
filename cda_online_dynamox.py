@@ -9,8 +9,9 @@ Etapas (isoladas; a falha de uma não derruba as independentes):
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time as dtime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 import ast
+import os
 import threading
 import time
 
@@ -18,7 +19,7 @@ import jwt
 import pandas as pd
 
 from cda_utils import (
-    Pipeline, abrir_aba, anexar_novos, avisar, dia_referencia, env_json,
+    CotaEsgotada, Pipeline, abrir_aba, anexar_novos, avisar, dia_referencia, env_json,
     env_obrigatoria, gravar_aba, http, log, sheets_retry,
 )
 
@@ -46,6 +47,11 @@ MAX_PAGINAS_LAUDOS = 1
 # derem 404 (acesso suspenso, ex.: troca de contrato), a etapa para sem
 # gastar ~1000 requisições. Quando o acesso voltar, roda normalmente.
 PONTOS_TESTE_ALERTAS = 5
+
+# Hierarquia: a varredura completa (~1000 requisições) estoura o limite da
+# Dynamox. Ela muda pouco, então só é refeita na API neste dia da semana
+# (0 = segunda) ou quando pedida em ETAPAS; nos outros dias é lida da planilha.
+DIA_HIERARQUIA_API = 0
 
 # Máquinas cuja telemetria (temperatura) é coletada — lista de IDs
 # (pode ter vários; mantenha só as necessárias por causa do limite)
@@ -333,7 +339,30 @@ def montar_hierarquia(df_workspaces, df_assets, df_points):
     return df
 
 
+def hierarquia_da_planilha():
+    valores = sheets_retry(abrir_aba(PLANILHAS["hierarquia"]).get_all_values)
+    if len(valores) < 2:
+        raise RuntimeError("Planilha de hierarquia vazia")
+    df = pd.DataFrame(valores[1:], columns=[str(c).strip() for c in valores[0]])
+    df = df.replace("", pd.NA)
+    log.info("Hierarquia lida da planilha: %s", df.shape)
+    return df
+
+
 def etapa_hierarquia():
+    pedida = "hierarquia" in (os.getenv("ETAPAS") or "").lower()
+    if not pedida and date.today().weekday() != DIA_HIERARQUIA_API:
+        log.info("Hierarquia: usando a planilha (a API só é varrida às segundas, para poupar a cota)")
+        return hierarquia_da_planilha()
+    try:
+        return hierarquia_da_api()
+    except CotaEsgotada as exc:
+        avisar(f"hierarquia: limite de requisições da Dynamox atingido ({exc}); "
+               "planilha preservada e usada nas demais etapas")
+        return hierarquia_da_planilha()
+
+
+def hierarquia_da_api():
     df_ws = montar_workspaces()
     df_assets = coletar_assets()
     df_points = coletar_pontos(df_assets)
@@ -522,6 +551,31 @@ def spots_das_maquinas():
     return list(dict.fromkeys(spots))
 
 
+ENDPOINTS_TELEMETRIA = ["/v1beta/telemetry/data-points/raw", "/v1/telemetry/data-points/raw"]
+
+
+def primeira_pagina_telemetria(params):
+    """A partir de 05/12/2026 o endpoint v1beta passou a responder 404. Tenta o
+    atual e, se der 404, a versão v1 (1 requisição a mais). Guarda o que funcionou."""
+    for i, caminho in enumerate(list(ENDPOINTS_TELEMETRIA)):
+        try:
+            data = api_get(caminho, params) or {}
+        except Exception as exc:  # noqa: BLE001
+            r = getattr(exc, "response", None)
+            if r is None or r.status_code != 404:
+                raise
+            if i == len(ENDPOINTS_TELEMETRIA) - 1:
+                raise RuntimeError(
+                    "telemetria: 404 em todos os endpoints (" + ", ".join(ENDPOINTS_TELEMETRIA)
+                    + ") — acesso indisponível (contrato/API)") from None
+            continue
+        if i:
+            log.warning("telemetria: usando %s (o anterior deu 404)", caminho)
+            ENDPOINTS_TELEMETRIA[:] = [caminho]
+        return data
+    return {}
+
+
 def etapa_telemetria(df_hier=None):
     if df_hier is not None and not df_hier.empty:
         spots = df_hier.loc[df_hier["machine.id"].isin(MACHINELIST), "spot.id"].dropna().unique().tolist()
@@ -542,9 +596,11 @@ def etapa_telemetria(df_hier=None):
 
     registros = []
     for mp_id in spots:
-        url, params = f"{API}/v1beta/telemetry/data-points/raw", {**base_params, "resourceId": mp_id}
-        while url:
-            data = api_get(url, params) or {}
+        url, params = None, {**base_params, "resourceId": mp_id}
+        data = primeira_pagina_telemetria(params)
+        while True:
+            if url:
+                data = api_get(url, params) or {}
             params = None  # a URL "next" já traz os parâmetros
             for item in data.get("data", []):
                 nome = (item.get("displayName") or {}).get("pt")
@@ -560,6 +616,8 @@ def etapa_telemetria(df_hier=None):
                         "dataPoints_datetime": dp.get("datetime"),
                     })
             url = data.get("next")
+            if not url:
+                break
 
     df = pd.DataFrame(registros)
     log.info("Telemetria: %d leituras", len(df))
